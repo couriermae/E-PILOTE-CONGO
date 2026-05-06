@@ -43,6 +43,17 @@ data class PlanDistribution(
     val groupesCount: Long
 )
 
+/**
+ * Snapshot agrégé des factures (interne au tableau de bord). Calculé en un seul
+ * passage SQL++ pour éviter le fan-out précédent (4 fonctions × `listInvoices()`).
+ */
+data class InvoiceDashboardSnapshot(
+    val count: Long,
+    val revenueTotal: Long,
+    val revenuePaid: Long,
+    val overdue: Long
+)
+
 // ── Catégories (CRUD dynamique) ─────────────────────────────────
 
 data class CategorieInfo(val code: String, val nom: String, val isCore: Boolean, val ordre: Int, val isActive: Boolean = true)

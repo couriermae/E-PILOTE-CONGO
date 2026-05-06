@@ -93,10 +93,11 @@ class AdminController(
             val dCategories   = async { categoryRepo.listCategories() }
             val dTotalSubs    = async { subscriptionRepo.countSubscriptions() }
             val dActiveSubs   = async { subscriptionRepo.countActiveSubscriptions() }
-            val dTotalInv     = async { repo.countInvoices() }
-            val dRevTotal     = async { repo.revenueTotal() }
-            val dRevPaid      = async { repo.revenuePaid() }
-            val dInvOverdue   = async { repo.countInvoicesOverdue() }
+            // Snapshot factures unifié : un seul async qui fait 2 requêtes N1QL
+            // agrégées au lieu des 4 anciens async (countInvoices, revenueTotal,
+            // revenuePaid, countInvoicesOverdue) qui appelaient chacun listInvoices()
+            // → 8 scans de collection. Cf. AdminRepository.aggregateInvoices.
+            val dInvoices     = async { repo.invoiceDashboardSnapshot() }
             val dByProvince   = async { repo.groupesByProvince() }
             val dPlanDist     = async { repo.planDistribution() }
             val dSubsByStatus = async { subscriptionRepo.subscriptionsByStatus() }
@@ -104,9 +105,12 @@ class AdminController(
             val dRecentI      = async { repo.recentInvoices(5) }
 
             awaitAll(dGroupes, dGroupesActifs, dEcoles, dUsers, dModules,
-                dPlans, dCategories, dTotalSubs, dActiveSubs, dTotalInv,
-                dRevTotal, dRevPaid, dInvOverdue, dByProvince, dPlanDist,
-                dSubsByStatus, dRecentG, dRecentI)
+                dPlans, dCategories, dTotalSubs, dActiveSubs, dInvoices,
+                dByProvince, dPlanDist, dSubsByStatus, dRecentG, dRecentI)
+
+            val invoices = dInvoices.await()
+            val plans    = dPlans.await()
+            val cats     = dCategories.await()
 
             ResponseEntity.ok(
                 DashboardStatsResponse(
@@ -114,16 +118,16 @@ class AdminController(
                     totalEcoles          = dEcoles.await(),
                     totalUtilisateurs    = dUsers.await(),
                     totalModules         = dModules.await(),
-                    totalPlans           = dPlans.await().size.toLong(),
-                    totalCategories      = dCategories.await().size.toLong(),
+                    totalPlans           = plans.size.toLong(),
+                    totalCategories      = cats.size.toLong(),
                     totalSubscriptions   = dTotalSubs.await(),
                     activeSubscriptions  = dActiveSubs.await(),
-                    totalInvoices        = dTotalInv.await(),
-                    revenueTotal         = dRevTotal.await(),
-                    revenuePaid          = dRevPaid.await(),
-                    invoicesOverdue      = dInvOverdue.await(),
-                    plans                = dPlans.await(),
-                    categories           = dCategories.await(),
+                    totalInvoices        = invoices.count,
+                    revenueTotal         = invoices.revenueTotal,
+                    revenuePaid          = invoices.revenuePaid,
+                    invoicesOverdue      = invoices.overdue,
+                    plans                = plans,
+                    categories           = cats,
                     groupesActifs        = dGroupesActifs.await(),
                     groupesByProvince    = dByProvince.await(),
                     planDistribution     = dPlanDist.await(),

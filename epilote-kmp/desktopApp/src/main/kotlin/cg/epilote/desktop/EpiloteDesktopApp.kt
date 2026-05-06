@@ -206,6 +206,17 @@ fun EpiloteDesktopApp() {
             var sidebarExpanded by remember { mutableStateOf(true) }
 
             // ── Initial data load + periodic refresh ──
+            //
+            // Stratégie : SSE temps réel = source primaire des deltas (groupes, plans,
+            // modules, factures, ...). Le polling reste comme filet de sécurité au cas où
+            // le flux SSE serait interrompu sans que la reconnexion auto ne le détecte
+            // (réseau, proxy intermédiaire). Avant : `refreshAll()` toutes les 60 s, soit
+            // 6 endpoints lourds (dont `/groupes` qui ramène les logos base64 ~900 Ko)
+            // toutes les minutes. Maintenant : on rafraîchit uniquement le snapshot
+            // léger `/dashboard-stats` (~7 Ko) toutes les 5 minutes ; les listes
+            // (groupes, plans, ...) sont remises à jour par SSE ou par les écrans qui
+            // les consomment via leurs propres `LaunchedEffect`. La reconnexion SSE
+            // déclenche déjà un `refreshAll` complet (`onReconnectNeeded` ci-dessus).
             LaunchedEffect(isSuperAdmin) {
                 if (isSuperAdmin) {
                     // Always refresh token before first load (access token may be expired)
@@ -217,8 +228,8 @@ fun EpiloteDesktopApp() {
                     }
                     adminRepo.refreshAll()
                     while (true) {
-                        delay(60_000)
-                        adminRepo.refreshAll()
+                        delay(5 * 60_000L)
+                        adminRepo.refreshDashboardStats()
                     }
                 }
             }

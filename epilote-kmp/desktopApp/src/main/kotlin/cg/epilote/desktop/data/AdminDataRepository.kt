@@ -191,13 +191,23 @@ class AdminDataRepository(
         log.info("[AdminRepo] refreshAll DONE — groupes=${_groupes.value.size} plans=${_plans.value.size} admins=${_adminUsers.value.size}")
     }
 
+    // Note de design : les méthodes `refresh*` ci-dessous ne réclament plus un
+    // `refreshDashboardStats()` synchrone. Elles délèguent à la version *Async*
+    // (cf. [refreshDashboardStatsAsync]) qui passe par [launchRefreshOnce] :
+    //   - les rafraîchissements concurrents sont coalesçés (1 seul appel à la fois) ;
+    //   - une rafale d'événements SSE (groupe + plan + admin + invoice en <1 s)
+    //     ne déclenche plus N appels à `/dashboard-stats` mais 1 ou 2.
+    // Le tableau de bord reçoit la mise à jour quelques ms plus tard via le StateFlow
+    // — pas d'impact UX puisque l'écran courant (groupes/plans/...) n'affiche pas
+    // les KPI dashboard.
+
     suspend fun refreshGroupes() {
         val groupes = runCatching { client.listGroupes() }.getOrNull()?.map { it.toGroupeDto() } ?: _groupes.value
         val admins = runCatching { client.listAllAdmins() }.getOrNull()?.map { it.toAdminUserDto() } ?: _adminUsers.value
         _groupes.value = groupes
         _adminGroupAdmins.value = buildAdminsByGroup(groupes, admins)
         _adminUsers.value = admins
-        refreshDashboardStats()
+        refreshDashboardStatsAsync()
     }
 
     suspend fun refreshPlans() {
@@ -207,7 +217,7 @@ class AdminDataRepository(
                 modulesIncluded = it.modulesIncluded, isActive = it.isActive)
         } ?: _plans.value
         _plans.value = plans
-        refreshDashboardStats()
+        refreshDashboardStatsAsync()
     }
 
     suspend fun refreshModules() {
@@ -215,7 +225,7 @@ class AdminDataRepository(
             ModuleDto(it.id, it.code, it.nom, it.categorieCode, it.description, it.isCore, it.requiredPlan, it.isActive, it.ordre)
         } ?: _modules.value
         _modules.value = modules
-        refreshDashboardStats()
+        refreshDashboardStatsAsync()
     }
 
     suspend fun refreshCategories() {
@@ -229,7 +239,7 @@ class AdminDataRepository(
         val admins = runCatching { client.listAllAdmins() }.getOrNull()?.map { it.toAdminUserDto() } ?: _adminUsers.value
         _adminUsers.value = admins
         _adminGroupAdmins.value = buildAdminsByGroup(_groupes.value, admins)
-        refreshDashboardStats()
+        refreshDashboardStatsAsync()
     }
 
     suspend fun refreshDashboardStats() {
