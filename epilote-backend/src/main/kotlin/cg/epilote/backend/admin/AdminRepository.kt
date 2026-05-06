@@ -1067,22 +1067,90 @@ class AdminRepository(
         }.getOrDefault(emptyMap())
     }
 
-    suspend fun countInvoices(): Long {
-        return listInvoices().size.toLong()
+    /**
+     * Snapshot agrégé des factures pour le tableau de bord.
+     *
+     * Avant : [countInvoices], [revenueTotal], [revenuePaid] et [countInvoicesOverdue]
+     * appelaient chacun [listInvoices], qui lit la totalité des collections `invoices`
+     * et `invoices_platform` (deux requêtes Capella par appel) puis matérialise toute
+     * la liste en mémoire pour la compter / sommer / filtrer côté JVM. Sur un tableau
+     * de bord rafraîchi périodiquement c'était jusqu'à 8 requêtes Capella et autant de
+     * scans de collection à chaque chargement.
+     *
+     * Maintenant : une seule requête N1QL agrégée par collection (deux pour couvrir le
+     * legacy), avec `SUM(CASE WHEN …)` pour calculer en place totaux, payés et en
+     * retard. Le statut `overdue` est dérivé à la volée comme dans [listInvoices] :
+     * une facture non payée / non annulée dont la `dateEcheance` est dépassée
+     * (`< NOW_MILLIS()`) est comptée comme en retard, garantissant le même résultat
+     * que l'ancienne pipeline mais sans hydrater chaque document. Cf. doc Couchbase
+     * « N1QL Aggregate Functions » et « now_millis ».
+     */
+    private data class InvoiceAggregates(
+        val count: Long,
+        val revenueTotal: Long,
+        val revenuePaid: Long,
+        val overdue: Long
+    )
+
+    private suspend fun aggregateInvoices(): InvoiceAggregates {
+        val sql = """
+            SELECT
+                COUNT(*) AS cnt,
+                SUM(IFMISSINGORNULL(`montantXAF`, 0)) AS revTotal,
+                SUM(CASE WHEN LOWER(IFMISSINGORNULL(`statut`, '')) = 'paid'
+                         THEN IFMISSINGORNULL(`montantXAF`, 0) ELSE 0 END) AS revPaid,
+                SUM(CASE WHEN LOWER(IFMISSINGORNULL(`statut`, '')) = 'overdue'
+                          OR (LOWER(IFMISSINGORNULL(`statut`, '')) NOT IN ['paid', 'cancelled']
+                              AND IFMISSINGORNULL(`dateEcheance`, 0) > 0
+                              AND `dateEcheance` < NOW_MILLIS())
+                         THEN 1 ELSE 0 END) AS overdue
+            FROM `%s` WHERE `type` IN ['invoice_platform', 'invoice']
+        """.trimIndent()
+
+        suspend fun aggOf(collection: String): InvoiceAggregates = runCatching {
+            val row = scope.query(sql.format(collection)).execute().rows.firstOrNull()
+                ?: return@runCatching InvoiceAggregates(0, 0, 0, 0)
+            val d = row.contentAs<Map<String, Any>>()
+            InvoiceAggregates(
+                count        = (d["cnt"] as? Number)?.toLong() ?: 0L,
+                revenueTotal = (d["revTotal"] as? Number)?.toLong() ?: 0L,
+                revenuePaid  = (d["revPaid"] as? Number)?.toLong() ?: 0L,
+                overdue      = (d["overdue"] as? Number)?.toLong() ?: 0L
+            )
+        }.getOrDefault(InvoiceAggregates(0, 0, 0, 0))
+
+        val primary = aggOf(INVOICES_COLLECTION)
+        val legacy  = aggOf(LEGACY_INVOICES_COLLECTION)
+        return InvoiceAggregates(
+            count        = primary.count + legacy.count,
+            revenueTotal = primary.revenueTotal + legacy.revenueTotal,
+            revenuePaid  = primary.revenuePaid + legacy.revenuePaid,
+            overdue      = primary.overdue + legacy.overdue
+        )
     }
 
-    suspend fun revenueTotal(): Long {
-        return listInvoices().sumOf { it.montantXAF }
-    }
+    suspend fun countInvoices(): Long = aggregateInvoices().count
 
-    suspend fun revenuePaid(): Long {
-        return listInvoices()
-            .filter { it.statut == "paid" }
-            .sumOf { it.montantXAF }
-    }
+    suspend fun revenueTotal(): Long = aggregateInvoices().revenueTotal
 
-    suspend fun countInvoicesOverdue(): Long {
-        return listInvoices().count { it.statut == "overdue" }.toLong()
+    suspend fun revenuePaid(): Long = aggregateInvoices().revenuePaid
+
+    suspend fun countInvoicesOverdue(): Long = aggregateInvoices().overdue
+
+    /**
+     * Snapshot complet des compteurs facture pour le tableau de bord en **un seul appel**.
+     * Le contrôleur l'utilise pour remplacer 4 appels parallèles (donc 8 requêtes Capella)
+     * par 2 requêtes agrégées. Les fonctions individuelles ci-dessus restent disponibles
+     * pour les rares appelants externes (chacune redéclenche un appel agrégé pour préserver
+     * la compatibilité comportementale avec l'ancienne API).
+     */
+    suspend fun invoiceDashboardSnapshot(): InvoiceDashboardSnapshot = aggregateInvoices().let {
+        InvoiceDashboardSnapshot(
+            count        = it.count,
+            revenueTotal = it.revenueTotal,
+            revenuePaid  = it.revenuePaid,
+            overdue      = it.overdue
+        )
     }
 
     suspend fun recentGroupes(limit: Int = 5): List<GroupeResponse> {
@@ -1125,8 +1193,41 @@ class AdminRepository(
         }
     }
 
+    /**
+     * Renvoie les `limit` factures les plus récentes via N1QL `ORDER BY … DESC LIMIT n`.
+     *
+     * Avant : `listInvoices().take(limit)` matérialisait toutes les factures (deux
+     * collections), recalculait le statut `overdue` côté JVM, triait, puis ne gardait
+     * que les N premières — coûteux dès quelques centaines de factures.
+     *
+     * Maintenant : la requête remonte uniquement les `limit` documents triés par
+     * `dateEmission DESC` côté serveur. Les statuts `overdue` dynamiques sont
+     * calculés sur le sous-ensemble retourné, comme [listInvoices] le fait.
+     */
     suspend fun recentInvoices(limit: Int = 5): List<InvoiceResponse> {
-        return listInvoices().take(limit)
+        suspend fun fromCollection(collection: String): List<InvoiceResponse> = runCatching {
+            val result = scope.query(
+                "SELECT META().id AS id, * FROM `${collection}` " +
+                    "WHERE `type` IN ['invoice_platform', 'invoice'] " +
+                    "ORDER BY IFMISSINGORNULL(`dateEmission`, 0) DESC LIMIT $limit"
+            ).execute()
+            result.rows.map { row ->
+                val data = row.contentAs<Map<String, Any>>()
+                val inner = data[collection] as? Map<*, *> ?: data
+                mapToInvoiceResponse(data["id"] as? String ?: "", inner)
+            }
+        }.getOrDefault(emptyList())
+
+        val currentTime = now()
+        val merged = (fromCollection(INVOICES_COLLECTION) + fromCollection(LEGACY_INVOICES_COLLECTION))
+            .map { invoice ->
+                if (invoice.statut == "paid" || invoice.statut == "cancelled") invoice
+                else if (invoice.dateEcheance in 1 until currentTime) invoice.copy(statut = "overdue")
+                else invoice
+            }
+            .distinctBy { it.id }
+            .sortedByDescending { maxOf(it.dateEmission, it.datePaiement ?: 0L) }
+        return merged.take(limit)
     }
 
     // ── Admin Users (Super Admin scope) ──────────────────────────

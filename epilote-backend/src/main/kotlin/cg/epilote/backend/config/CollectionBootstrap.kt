@@ -64,7 +64,18 @@ class CollectionBootstrap(
         "CREATE INDEX IF NOT EXISTS idx_school_groups_plan ON school_groups(IFMISSINGORNULL(planId, '')) WHERE type IN ['school_group', 'groupe']",
         "CREATE INDEX IF NOT EXISTS idx_school_groups_active ON school_groups(IFMISSINGORNULL(isActive, is_active, true)) WHERE type IN ['school_group', 'groupe']",
         "CREATE INDEX IF NOT EXISTS idx_schools_group_any ON schools(IFMISSINGORNULL(groupId, groupeId)) WHERE type = 'school'",
-        "CREATE INDEX IF NOT EXISTS idx_users_group_any ON users(IFMISSINGORNULL(groupId, groupeId)) WHERE type = 'user'"
+        "CREATE INDEX IF NOT EXISTS idx_users_group_any ON users(IFMISSINGORNULL(groupId, groupeId)) WHERE type = 'user'",
+        // Index dédiés aux agrégats / tris du tableau de bord SuperAdmin (factures).
+        // Cible : `aggregateInvoices()` (filtre `type`) et `recentInvoices()`
+        // (`ORDER BY dateEmission DESC LIMIT n`). Cf. doc Couchbase
+        // « N1QL Indexes » & « Aggregate pushdown ».
+        "CREATE INDEX IF NOT EXISTS idx_invoices_type_emission ON invoices(IFMISSINGORNULL(`dateEmission`, 0) DESC) WHERE `type` IN ['invoice_platform', 'invoice']",
+        "CREATE INDEX IF NOT EXISTS idx_invoices_type_statut ON invoices(LOWER(IFMISSINGORNULL(`statut`, '')), IFMISSINGORNULL(`montantXAF`, 0), IFMISSINGORNULL(`dateEcheance`, 0)) WHERE `type` IN ['invoice_platform', 'invoice']",
+        "CREATE INDEX IF NOT EXISTS idx_invoices_legacy_emission ON invoices_platform(IFMISSINGORNULL(`dateEmission`, 0) DESC) WHERE `type` IN ['invoice_platform', 'invoice']",
+        "CREATE INDEX IF NOT EXISTS idx_invoices_legacy_statut ON invoices_platform(LOWER(IFMISSINGORNULL(`statut`, '')), IFMISSINGORNULL(`montantXAF`, 0), IFMISSINGORNULL(`dateEcheance`, 0)) WHERE `type` IN ['invoice_platform', 'invoice']",
+        // Subscriptions : filtre statut + comptage actif. `subscriptionsByStatus`
+        // et `countActiveSubscriptions` filtrent dessus.
+        "CREATE INDEX IF NOT EXISTS idx_subscriptions_statut ON subscriptions(LOWER(IFMISSINGORNULL(`statut`, ''))) WHERE `type` = 'subscription'"
     )
 
     @EventListener(ApplicationReadyEvent::class)

@@ -38,11 +38,19 @@ fun SuperAdminDashboardScreen(
     val scrollState = rememberScrollState()
     var visible by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) {
-        // Force un rafraîchissement dès l'affichage du tableau de bord pour éviter
-        // l'affichage transitoire des KPIs par défaut (0 partout) tant que le refresh
-        // global n'a pas encore répondu. Cf. AdminDataRepository.refreshAll().
+        // Anime l'apparition des sections (cf. `AnimatedSection`) au montage.
+        //
+        // `onRefresh()` n'est plus appelé ici : `EpiloteDesktopApp.LaunchedEffect`
+        // déclenche déjà `adminRepo.refreshAll()` au login + un polling léger
+        // toutes les 5 minutes, et chaque événement SSE patch localement les
+        // collections concernées (`AdminDataRepository.onSseEvent`). Appeler
+        // `onRefresh()` ici causait un second `/dashboard-stats` concurrent à
+        // chaque navigation vers le tableau de bord — sans bénéfice utilisateur,
+        // mais avec un flicker visible quand la requête répond plus tard et
+        // remplace les KPIs déjà calculés. Si l'utilisateur veut forcer un
+        // rafraîchissement, le bouton « Refresh » du WelcomeSection reste en
+        // place et invoque `onRefresh()`.
         visible = true
-        onRefresh()
     }
 
     Column(
